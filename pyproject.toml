@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "rag-bot"
 version = "0.1.0"
-description = "Learn RAG step by step: load local text files and split them into chunks."
+description = "Learn RAG step by step: load local text files, split them into chunks, and embed them locally."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -14,6 +14,7 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest", "ruff"]
+embeddings = ["sentence-transformers>=3.0"]
 
 [project.scripts]
 rag-bot = "rag_bot.cli:main"

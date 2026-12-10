@@ -25,9 +25,9 @@ python -m rag_bot embed examples/docs
 ```
 
 Each line keeps the chunk's stable ID and adds its vector length
-(384 values) plus a short preview of the first few numbers. Later
-steps will search these chunks and answer questions with them.
-Search does not exist yet.
+(384 values) plus a short preview of the first few numbers. Step 3
+searches these chunks by meaning and shows the best matches.
+Answering questions with a generated reply comes later.
 
 ## What it is
 
@@ -36,8 +36,8 @@ augmented generation) app is built, starting from plain local
 text files. A RAG app finds relevant text first, then uses it
 to answer a question. Step 1 has no search — just loading and chunking,
 done well enough to build on. Step 2 adds one small local
-embedding model and nothing else: no search, no stored vectors,
-and no answers yet.
+embedding model. Step 3 adds search by meaning on top of it.
+Still no stored vectors and no generated answers yet.
 
 ## Why it matters
 
@@ -83,6 +83,16 @@ returns a different number of vectors than it was given texts,
 the command stops with an error instead of dropping or
 mismatching a chunk. The model package is imported lazily, only
 when you run `embed`, so `chunk` needs nothing extra installed.
+
+The retriever (`rag_bot/retriever.py`) embeds your question with
+the same model and the same batch embedder, then scores every
+chunk against it. The score is cosine similarity: how closely
+two lists of numbers point in the same direction, from -1 to 1.
+It computes every score exactly, in memory, and prints the best
+matches first. Equal scores keep the original chunk order, so
+the same question always gives the same ranking. Nothing is
+stored, and there is no cutoff score: the best matches are
+shown even when they are weak.
 
 ## Step 2: Turn chunks into embeddings
 
@@ -153,6 +163,82 @@ run the embed command again with the defaults — does it still
 work, and what does that tell you about where the model lives
 after the first run?
 
+## Step 3: Search chunks by meaning
+
+Step 3 finds the chunks whose meaning is closest to your
+question. It uses the same local model as Step 2 for both the
+chunks and the question, so their numbers can be compared. You
+do not need Ollama for this step. There is no API key, and the
+model runs on your own machine.
+
+Keyword search looks for the exact words you typed. It would
+miss a chunk that says "sunniest spot" when your question asks
+about "sun". This step works differently. It turns your
+question into numbers with the same model, then compares those
+numbers with the numbers for each chunk. The comparison is
+cosine similarity: how closely two lists of numbers point in
+the same direction. Every chunk is scored exactly, in memory,
+and the best matches come first. No database is involved, and
+nothing is stored.
+
+The score is not confidence. A score of 0.7131 does not mean
+"71% sure." Scores only rank chunks against each other. The
+best chunk is always shown first, even when your question has
+nothing to do with your files, because there is no cutoff
+score. Always read the text before you trust a match.
+
+Run this with the sample files. The default path is
+`examples/docs`, so you do not need a `--path` option:
+
+```bash
+python -m pip install -e ".[embeddings]"
+python -m rag_bot search "How much sun do tomatoes need?"
+```
+
+The install line is the same one from Step 2. It installs
+NumPy, sentence-transformers, and PyTorch. The first run
+downloads the model itself — about 90 MB of weights — and
+caches it on your machine. Later runs reuse that cache. After
+the first run you can set `HF_HUB_OFFLINE=1` to run with no
+network at all.
+
+You get the best matching chunks, each with its source ID and
+score:
+
+```text
+[guides/growing-tomatoes.txt#1] (score: 0.7131)
+Growing tomatoes in a sunny corner Tomatoes want warmth, steady water, and as much sun as you can give them. Choose the sunniest spot in the garden, ideally one that gets at least six hours of direct light each day.
+
+[guides/growing-tomatoes.txt#2] (score: 0.5824)
+of direct light each day. Dig a hole deeper than the pot the plant came in, because tomatoes grow extra roots along buried stems. Set the plant in, firm the soil gently around it, and water well right away. Push
+
+[guides/growing-tomatoes.txt#4] (score: 0.3161)
+add a thick layer of mulch to keep the soil cool and moist. Check the leaves every few days for yellow spots or holes, and pick off anything that looks unhealthy. With luck and patience, the first ripe fruit should
+```
+
+The top chunk is the known source for your question: the
+tomato guide chunk about sun. The number in brackets is the
+chunk ID from Step 1, so you can see exactly where the text
+came from.
+
+By default only the top 3 chunks are shown. Use `--top-k` to
+show more or fewer. The count is capped at the number of
+chunks available, so `--top-k 99` shows every chunk rather
+than failing. The search command takes its path with `--path` (not
+positionally, as `chunk` and `embed` do), and accepts the same
+`--chunk-words` and `--overlap-words` options:
+
+```bash
+python -m rag_bot search "How much sun do tomatoes need?" --top-k 5
+python -m rag_bot search "Where can I borrow a book?" --path examples/docs --chunk-words 40 --overlap-words 5
+```
+
+Exercise: ask a question your files cannot answer, such as
+`python -m rag_bot search "How do I fix a bicycle brake?"`.
+Search still shows three chunks. Look at the scores and read
+the text. What does the score tell you, and what does it not
+tell you?
+
 ## Setup and run
 
 Every step needs Python 3.11 or newer. The chunk step needs no
@@ -194,9 +280,10 @@ Then install the project and the dev tools:
 python -m pip install -e ".[dev]"
 ```
 
-For Step 2, install the embeddings extra and run the `embed`
-command as shown in Step 2 above — this README keeps that install
-and run in one place, and explains the downloads involved.
+For Steps 2 and 3, install the embeddings extra and run the
+`embed` or `search` command as shown above — this README keeps
+that install and run in one place, and explains the downloads
+involved.
 
 Now run the chunk command on the sample documents:
 
@@ -209,8 +296,11 @@ texts written for this repository and released under CC0 — see
 [`examples/README.md`](examples/README.md). To chunk your own
 files, point the command at a `.txt` file or a folder instead.
 Try smaller chunks with `--chunk-words 10 --overlap-words 2`.
-The `embed` command accepts the same path and chunk options — see
-Step 2 above for its install and run commands.
+The `embed` command accepts the same path and chunk options as
+`chunk`. `search` takes its path with `--path` instead of
+positionally, accepts the same chunk options, and also takes
+`--top-k` (default 3). See Step 2 and Step 3 above for their
+install and run commands.
 
 Run the tests and the linter with:
 

@@ -2,7 +2,7 @@
 
 The embedding model is optional and loaded lazily: importing this
 module, and the ``chunk`` command, never import ``sentence-transformers``.
-Install it only for the ``embed`` command with::
+Install it only for the ``embed`` and ``search`` commands with::
 
     python -m pip install -e ".[embeddings]"
 
@@ -155,7 +155,7 @@ class SentenceTransformerEmbedder:
             if exc.name == "sentence_transformers":
                 raise EmbeddingError(
                     "the optional sentence-transformers package is not "
-                    "installed, so the embed command cannot run. Install it "
+                    "installed, so local embeddings cannot run. Install it "
                     'with: python -m pip install -e ".[embeddings]"'
                 ) from exc
             detail = _detail(exc)

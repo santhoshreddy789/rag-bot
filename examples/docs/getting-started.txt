@@ -1,0 +1,19 @@
+Getting started with a small Python project
+
+A clean start makes later steps easier. First, make a folder for
+the project and open a terminal inside it. Then create a virtual
+environment, which is a private copy of Python and its tools just
+for this project. On Windows you run the activate script from the
+Scripts folder. On macOS and Linux you activate the environment
+from the bin folder. Once it is active, your prompt usually shows
+the environment name, and commands like python and pip point to
+the project copy instead of a system-wide install.
+
+Next, install the project itself with pip so the package can be
+imported from anywhere. After that, run the tests to check that
+everything works on your machine before you change any code. If a
+test fails, read the error message slowly: it usually names the
+file and the line that caused the problem. Fix one small thing at
+a time, then run the tests again. Small steps keep a beginner
+project understandable, and they make it easy to undo a change
+that did not work out as planned.

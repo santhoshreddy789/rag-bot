@@ -1,4 +1,7 @@
+import subprocess
 import sys
+import textwrap
+from pathlib import Path
 
 from rag_bot.cli import main
 
@@ -210,3 +213,402 @@ def test_embed_command_missing_path_is_a_readable_error(tmp_path, capsys):
     assert "does not exist" in captured.err
     assert captured.out == ""
     assert fake.calls == []
+
+
+class MappingEmbedder:
+    """Fake embedder for search: returns the vector mapped to each text."""
+
+    def __init__(self, mapping):
+        self.calls = []
+        self._mapping = mapping
+
+    def embed(self, texts):
+        self.calls.append(list(texts))
+        return [list(self._mapping[text]) for text in texts]
+
+
+class KeywordEmbedder:
+    """Fake embedder for the sample docs: tomatoes point one way."""
+
+    def __init__(self):
+        self.calls = []
+
+    def embed(self, texts):
+        self.calls.append(list(texts))
+        vectors = []
+        for text in texts:
+            lowered = text.lower()
+            if "tomato" in lowered or "sun" in lowered:
+                vectors.append([1.0, 0.0])
+            elif "library" in lowered or "book" in lowered:
+                vectors.append([0.0, 1.0])
+            else:
+                vectors.append([-1.0, 0.0])
+        return vectors
+
+
+def block_numpy(monkeypatch):
+    """Make ``import numpy`` report the package as absent."""
+
+    class Blocker:
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == "numpy" or fullname.startswith("numpy."):
+                raise ModuleNotFoundError(
+                    "No module named 'numpy'", name="numpy"
+                )
+            return None
+
+    monkeypatch.setattr(sys, "meta_path", [Blocker(), *sys.meta_path])
+    monkeypatch.delitem(sys.modules, "numpy", raising=False)
+
+
+def repo_root():
+    return Path(__file__).resolve().parent.parent
+
+
+def test_search_command_ranks_by_cosine_printing_id_score_and_text(
+    tmp_path, capsys
+):
+    write(tmp_path / "a.txt", "one two")
+    write(tmp_path / "b.txt", "three four")
+    fake = MappingEmbedder(
+        {
+            "one two": [1.0, 0.0],
+            "three four": [10.0, 10.0],
+            "aligned question?": [1.0, 0.0],
+        }
+    )
+
+    exit_code = main(
+        [
+            "search",
+            "aligned question?",
+            "--path",
+            str(tmp_path),
+            "--chunk-words",
+            "2",
+            "--overlap-words",
+            "0",
+            "--top-k",
+            "2",
+        ],
+        embedder=fake,
+    )
+
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert "[a.txt#1] (score: 1.0000)\none two\n" in out
+    assert "[b.txt#1] (score: 0.7071)\nthree four\n" in out
+    assert out.index("[a.txt#1]") < out.index("[b.txt#1]")
+    assert fake.calls == [["one two", "three four"], ["aligned question?"]]
+
+
+def test_search_command_defaults_to_top_three(tmp_path, capsys):
+    write(tmp_path / "a.txt", "one two")
+    write(tmp_path / "b.txt", "three four")
+    write(tmp_path / "c.txt", "five six")
+    write(tmp_path / "d.txt", "seven eight")
+    fake = MappingEmbedder(
+        {
+            "one two": [1.0, 0.0],
+            "three four": [1.0, 1.0],
+            "five six": [0.0, 1.0],
+            "seven eight": [-1.0, 0.0],
+            "a question?": [1.0, 0.0],
+        }
+    )
+
+    exit_code = main(
+        ["search", "a question?", "--path", str(tmp_path)], embedder=fake
+    )
+
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert out.count("(score:") == 3
+    assert "[a.txt#1] (score: 1.0000)" in out
+    assert "[d.txt#1]" not in out
+
+
+def test_search_command_caps_top_k_at_available_chunks(tmp_path, capsys):
+    write(tmp_path / "a.txt", "one two")
+    write(tmp_path / "b.txt", "three four")
+    fake = MappingEmbedder(
+        {
+            "one two": [1.0, 0.0],
+            "three four": [0.0, 1.0],
+            "a question?": [1.0, 0.0],
+        }
+    )
+
+    exit_code = main(
+        [
+            "search",
+            "a question?",
+            "--path",
+            str(tmp_path),
+            "--top-k",
+            "99",
+        ],
+        embedder=fake,
+    )
+
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert out.count("(score:") == 2
+    assert "[a.txt#1] (score:" in out
+    assert "[b.txt#1] (score:" in out
+
+
+def test_search_command_accepts_a_single_file(tmp_path, capsys):
+    file = write(tmp_path / "notes.txt", "hello there world")
+    fake = MappingEmbedder(
+        {
+            "hello there": [0.0, 1.0],
+            "world": [1.0, 0.0],
+            "a question?": [1.0, 0.0],
+        }
+    )
+
+    exit_code = main(
+        [
+            "search",
+            "a question?",
+            "--path",
+            str(file),
+            "--chunk-words",
+            "2",
+            "--overlap-words",
+            "0",
+            "--top-k",
+            "1",
+        ],
+        embedder=fake,
+    )
+
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert "[notes.txt#2] (score: 1.0000)\nworld\n" in out
+    assert "[notes.txt#1]" not in out
+
+
+def test_search_command_uses_examples_docs_by_default(monkeypatch, capsys):
+    monkeypatch.chdir(repo_root())
+    fake = KeywordEmbedder()
+
+    exit_code = main(
+        ["search", "How much sun do tomatoes need?"], embedder=fake
+    )
+
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert "[guides/growing-tomatoes.txt#1] (score: 1.0000)" in out
+    assert "Tomatoes want warmth" in out
+    assert out.index("[guides/growing-tomatoes.txt#1]") < out.index(
+        "[guides/growing-tomatoes.txt#2]"
+    )
+    assert len(fake.calls[0]) == 16
+    assert fake.calls[1] == ["How much sun do tomatoes need?"]
+
+
+def test_search_command_blank_question_never_embeds(tmp_path, capsys):
+    write(tmp_path / "a.txt", "one two")
+    fake = MappingEmbedder({"one two": [1.0, 0.0]})
+
+    exit_code = main(
+        ["search", "   ", "--path", str(tmp_path)], embedder=fake
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert captured.out == ""
+    assert "question must not be blank" in captured.err
+    assert fake.calls == []
+
+
+def test_search_command_non_positive_top_k_never_embeds(tmp_path, capsys):
+    write(tmp_path / "a.txt", "one two")
+    fake = MappingEmbedder({"one two": [1.0, 0.0]})
+
+    for bad_value in ("0", "-1"):
+        exit_code = main(
+            [
+                "search",
+                "a question?",
+                "--path",
+                str(tmp_path),
+                f"--top-k={bad_value}",
+            ],
+            embedder=fake,
+        )
+        captured = capsys.readouterr()
+        assert exit_code == 1
+        assert captured.out == ""
+        assert "--top-k must be at least 1" in captured.err
+
+    assert fake.calls == []
+
+
+def test_search_command_missing_path_never_embeds(tmp_path, capsys):
+    fake = MappingEmbedder({})
+
+    exit_code = main(
+        ["search", "a question?", "--path", str(tmp_path / "missing")],
+        embedder=fake,
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert captured.out == ""
+    assert "does not exist" in captured.err
+    assert fake.calls == []
+
+
+def test_search_command_bad_chunk_settings_never_embed(tmp_path, capsys):
+    write(tmp_path / "a.txt", "one two three")
+    fake = MappingEmbedder({})
+
+    exit_code = main(
+        [
+            "search",
+            "a question?",
+            "--path",
+            str(tmp_path),
+            "--chunk-words",
+            "2",
+            "--overlap-words",
+            "2",
+        ],
+        embedder=fake,
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert captured.out == ""
+    assert "must be smaller than" in captured.err
+    assert fake.calls == []
+
+
+def test_search_command_zero_norm_question_is_a_readable_error(tmp_path, capsys):
+    write(tmp_path / "a.txt", "one two")
+    fake = MappingEmbedder(
+        {"one two": [1.0, 0.0], "a question?": [0.0, 0.0]}
+    )
+
+    exit_code = main(
+        ["search", "a question?", "--path", str(tmp_path)], embedder=fake
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert captured.out == ""
+    assert "zero norm" in captured.err
+
+
+def test_search_command_question_count_mismatch_prints_nothing(
+    tmp_path, capsys
+):
+    write(tmp_path / "a.txt", "one two")
+
+    class BadQueryEmbedder:
+        def __init__(self):
+            self.calls = []
+
+        def embed(self, texts):
+            texts = list(texts)
+            self.calls.append(texts)
+            if texts == ["a question?"]:
+                return []
+            return [[1.0, 0.0] for _ in texts]
+
+    fake = BadQueryEmbedder()
+
+    exit_code = main(
+        ["search", "a question?", "--path", str(tmp_path)], embedder=fake
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert captured.out == ""
+    assert captured.err.startswith("Error:")
+    assert "for the question, expected 1" in captured.err
+
+
+def test_search_command_missing_numpy_is_a_readable_error(
+    tmp_path, capsys, monkeypatch
+):
+    write(tmp_path / "a.txt", "one two")
+    fake = MappingEmbedder(
+        {"one two": [1.0, 0.0], "a question?": [1.0, 0.0]}
+    )
+    block_numpy(monkeypatch)
+
+    exit_code = main(
+        ["search", "a question?", "--path", str(tmp_path)], embedder=fake
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert captured.out == ""
+    assert "Error:" in captured.err
+    assert "not installed" in captured.err
+    assert 'pip install -e ".[embeddings]"' in captured.err
+    assert "Traceback" not in captured.err
+    assert fake.calls == []
+
+
+def test_search_command_missing_dependency_is_a_readable_error(
+    tmp_path, capsys, monkeypatch
+):
+    write(tmp_path / "a.txt", "one two")
+    block_sentence_transformers(monkeypatch)
+
+    exit_code = main(
+        ["search", "a question?", "--path", str(tmp_path)]
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert captured.out == ""
+    assert "Error:" in captured.err
+    assert "not installed" in captured.err
+    assert 'pip install -e ".[embeddings]"' in captured.err
+
+
+def test_chunk_command_works_without_numpy_or_sentence_transformers(tmp_path):
+    file = write(tmp_path / "notes.txt", "hello there world")
+    script = textwrap.dedent(
+        f"""
+        import sys
+        sys.path.insert(0, {str(repo_root())!r})
+
+        class Blocker:
+            def find_spec(self, fullname, path=None, target=None):
+                root = fullname.split(".")[0]
+                if root in ("numpy", "sentence_transformers"):
+                    raise ModuleNotFoundError(
+                        "No module named '" + root + "'", name=root
+                    )
+                return None
+
+        sys.meta_path.insert(0, Blocker())
+        for name in list(sys.modules):
+            if name.split(".")[0] in ("numpy", "sentence_transformers"):
+                del sys.modules[name]
+
+        from rag_bot.cli import main
+
+        raise SystemExit(main(["chunk", {str(file)!r}]))
+        """
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=repo_root(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0
+    assert "[notes.txt#1]\nhello there world\n" in result.stdout
+    assert "Traceback" not in result.stderr

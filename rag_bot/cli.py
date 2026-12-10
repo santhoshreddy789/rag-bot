@@ -12,16 +12,14 @@ from rag_bot.embedder import (
     embed_chunks,
 )
 from rag_bot.loader import LoadError, load_documents
+from rag_bot.retriever import RetrievalError, SearchResult, retrieve
 
 PREVIEW_VALUES = 5
+DEFAULT_SEARCH_PATH = "examples/docs"
 
 
-def _add_chunk_options(subparser: argparse.ArgumentParser) -> None:
-    """Add the path and chunk-size options shared by chunk and embed."""
-    subparser.add_argument(
-        "path",
-        help="A .txt file, or a folder searched recursively for .txt files.",
-    )
+def _add_chunk_settings(subparser: argparse.ArgumentParser) -> None:
+    """Add the chunk-size options shared by chunk, embed, and search."""
     subparser.add_argument(
         "--chunk-words",
         type=int,
@@ -39,6 +37,15 @@ def _add_chunk_options(subparser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_chunk_options(subparser: argparse.ArgumentParser) -> None:
+    """Add the path and chunk-size options shared by chunk and embed."""
+    subparser.add_argument(
+        "path",
+        help="A .txt file, or a folder searched recursively for .txt files.",
+    )
+    _add_chunk_settings(subparser)
+
+
 def _format_embedded(embedded_id: str, vector: Sequence[float]) -> str:
     shown = ", ".join(f"{value:.4f}" for value in vector[:PREVIEW_VALUES])
     return (
@@ -47,10 +54,18 @@ def _format_embedded(embedded_id: str, vector: Sequence[float]) -> str:
     )
 
 
+def _format_search_result(result: SearchResult) -> str:
+    score = 0.0 if result.score == 0 else result.score
+    return f"[{result.id}] (score: {score:.4f})"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rag-bot",
-        description="Learn RAG step by step, from document chunks to embeddings.",
+        description=(
+            "Learn RAG step by step, from document chunks to embeddings "
+            "and search."
+        ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -76,6 +91,37 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_chunk_options(embed)
+
+    search = subparsers.add_parser(
+        "search",
+        help="Embed a question and print the best-matching chunks with scores.",
+        description=(
+            "Load a .txt file or a folder of .txt files (default: "
+            "examples/docs), split it into chunks, embed the chunks and "
+            "your question with the same local model, and print the "
+            "best-matching chunks first with each chunk's stable ID, "
+            "its cosine score, and its text. Nothing is stored."
+        ),
+    )
+    search.add_argument(
+        "query",
+        help='Question to search for, for example "How much sun do tomatoes need?"',
+    )
+    search.add_argument(
+        "--path",
+        default=DEFAULT_SEARCH_PATH,
+        help=(
+            "A .txt file, or a folder searched recursively for .txt files "
+            "(default: examples/docs)."
+        ),
+    )
+    _add_chunk_settings(search)
+    search.add_argument(
+        "--top-k",
+        type=int,
+        default=3,
+        help="Most results to show (default: 3; must be at least 1).",
+    )
     return parser
 
 
@@ -84,6 +130,16 @@ def main(
     embedder: TextEmbedder | None = None,
 ) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "search":
+        if not args.query.strip():
+            print("Error: question must not be blank.", file=sys.stderr)
+            return 1
+        if args.top_k < 1:
+            print(
+                f"Error: --top-k must be at least 1, got {args.top_k}.",
+                file=sys.stderr,
+            )
+            return 1
     try:
         documents = load_documents(args.path)
         chunks = chunk_documents(
@@ -110,6 +166,24 @@ def main(
         active_embedder = embedder
     else:
         active_embedder = SentenceTransformerEmbedder()
+
+    if args.command == "search":
+        try:
+            results = retrieve(
+                chunks,
+                args.query,
+                active_embedder,
+                top_k=args.top_k,
+            )
+        except (EmbeddingError, RetrievalError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        for result in results:
+            print(_format_search_result(result))
+            print(result.chunk.text)
+            print()
+        return 0
+
     try:
         embedded_chunks = embed_chunks(chunks, active_embedder)
     except EmbeddingError as exc:

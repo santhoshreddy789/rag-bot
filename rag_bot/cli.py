@@ -11,6 +11,13 @@ from rag_bot.embedder import (
     TextEmbedder,
     embed_chunks,
 )
+from rag_bot.generator import (
+    DEFAULT_OLLAMA_MODEL,
+    GenerationError,
+    OllamaGenerator,
+    TextGenerator,
+    validate_generated_answer,
+)
 from rag_bot.loader import LoadError, load_documents
 from rag_bot.retriever import RetrievalError, SearchResult, retrieve
 
@@ -19,7 +26,7 @@ DEFAULT_SEARCH_PATH = "examples/docs"
 
 
 def _add_chunk_settings(subparser: argparse.ArgumentParser) -> None:
-    """Add the chunk-size options shared by chunk, embed, and search."""
+    """Add the chunk-size options shared by chunk, embed, search, and ask."""
     subparser.add_argument(
         "--chunk-words",
         type=int,
@@ -46,6 +53,29 @@ def _add_chunk_options(subparser: argparse.ArgumentParser) -> None:
     _add_chunk_settings(subparser)
 
 
+def _add_retrieval_options(subparser: argparse.ArgumentParser) -> None:
+    """Add the question and corpus options shared by search and ask."""
+    subparser.add_argument(
+        "query",
+        help='Question to ask, for example "How much sun do tomatoes need?"',
+    )
+    subparser.add_argument(
+        "--path",
+        default=DEFAULT_SEARCH_PATH,
+        help=(
+            "A .txt file, or a folder searched recursively for .txt files "
+            "(default: examples/docs)."
+        ),
+    )
+    _add_chunk_settings(subparser)
+    subparser.add_argument(
+        "--top-k",
+        type=int,
+        default=3,
+        help="Most chunks to retrieve (default: 3; must be at least 1).",
+    )
+
+
 def _format_embedded(embedded_id: str, vector: Sequence[float]) -> str:
     shown = ", ".join(f"{value:.4f}" for value in vector[:PREVIEW_VALUES])
     return (
@@ -63,8 +93,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rag-bot",
         description=(
-            "Learn RAG step by step, from document chunks to embeddings "
-            "and search."
+            "Learn RAG step by step, from document chunks to embeddings, "
+            "search, and cited answers."
         ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -103,24 +133,31 @@ def build_parser() -> argparse.ArgumentParser:
             "its cosine score, and its text. Nothing is stored."
         ),
     )
-    search.add_argument(
-        "query",
-        help='Question to search for, for example "How much sun do tomatoes need?"',
-    )
-    search.add_argument(
-        "--path",
-        default=DEFAULT_SEARCH_PATH,
-        help=(
-            "A .txt file, or a folder searched recursively for .txt files "
-            "(default: examples/docs)."
+    _add_retrieval_options(search)
+
+    ask = subparsers.add_parser(
+        "ask",
+        help="Retrieve chunks, then answer with citations from a local model.",
+        description=(
+            "Load a .txt file or a folder of .txt files (default: "
+            "examples/docs), split it into chunks, retrieve the "
+            "best-matching chunks for your question, and send only "
+            "those chunks to a local Ollama model. The model is "
+            "instructed to answer only from that text, list the chunk "
+            "IDs it used separately, and abstain when the text does "
+            "not support an answer. Citations are checked locally "
+            "against the retrieved chunks before the answer is "
+            "printed."
         ),
     )
-    _add_chunk_settings(search)
-    search.add_argument(
-        "--top-k",
-        type=int,
-        default=3,
-        help="Most results to show (default: 3; must be at least 1).",
+    _add_retrieval_options(ask)
+    ask.add_argument(
+        "--model",
+        default=DEFAULT_OLLAMA_MODEL,
+        help=(
+            "Locally pulled Ollama model to answer with "
+            f"(default: {DEFAULT_OLLAMA_MODEL})."
+        ),
     )
     return parser
 
@@ -128,9 +165,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(
     argv: Sequence[str] | None = None,
     embedder: TextEmbedder | None = None,
+    generator: TextGenerator | None = None,
 ) -> int:
     args = build_parser().parse_args(argv)
-    if args.command == "search":
+    if args.command in ("search", "ask"):
         if not args.query.strip():
             print("Error: question must not be blank.", file=sys.stderr)
             return 1
@@ -167,7 +205,7 @@ def main(
     else:
         active_embedder = SentenceTransformerEmbedder()
 
-    if args.command == "search":
+    if args.command in ("search", "ask"):
         try:
             results = retrieve(
                 chunks,
@@ -178,10 +216,41 @@ def main(
         except (EmbeddingError, RetrievalError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
-        for result in results:
-            print(_format_search_result(result))
-            print(result.chunk.text)
-            print()
+        if args.command == "search":
+            for result in results:
+                print(_format_search_result(result))
+                print(result.chunk.text)
+                print()
+            return 0
+
+        try:
+            active_generator = (
+                generator
+                if generator is not None
+                else OllamaGenerator(model=args.model)
+            )
+            generated = active_generator.generate(args.query, results)
+            answer = validate_generated_answer(generated, results)
+        except GenerationError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        except Exception as exc:
+            detail = str(exc).strip().rstrip(".") or type(exc).__name__
+            print(f"Error: answer model failed: {detail}.", file=sys.stderr)
+            return 1
+
+        if answer.unsupported:
+            print(
+                "The retrieved sources do not support an answer "
+                "to this question."
+            )
+            checked = ", ".join(f"[{result.id}]" for result in results)
+            print(f"Sources checked: {checked}")
+            return 0
+        print(answer.answer)
+        print()
+        citations = ", ".join(f"[{cited_id}]" for cited_id in answer.cited_ids)
+        print(f"Citations: {citations}")
         return 0
 
     try:

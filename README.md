@@ -27,7 +27,10 @@ python -m rag_bot embed examples/docs
 Each line keeps the chunk's stable ID and adds its vector length
 (384 values) plus a short preview of the first few numbers. Step 3
 searches these chunks by meaning and shows the best matches.
-Answering questions with a generated reply comes later.
+Step 4 goes one step further: it sends the best-matching chunks
+to a small model running locally through Ollama. The model is
+instructed to write a short answer, list the chunks it used
+separately, or abstain when the chunks do not support an answer.
 
 ## What it is
 
@@ -37,7 +40,12 @@ text files. A RAG app finds relevant text first, then uses it
 to answer a question. Step 1 has no search — just loading and chunking,
 done well enough to build on. Step 2 adds one small local
 embedding model. Step 3 adds search by meaning on top of it.
-Still no stored vectors and no generated answers yet.
+Step 4 adds the answer: a second small model, run locally
+through Ollama, is instructed to reply from the retrieved chunks
+only and cite them — or to abstain. Instructions are not
+guarantees, so citations are also checked in code. Vectors are
+still not stored —
+every command recomputes them from your files.
 
 ## Why it matters
 
@@ -93,6 +101,26 @@ matches first. Equal scores keep the original chunk order, so
 the same question always gives the same ranking. Nothing is
 stored, and there is no cutoff score: the best matches are
 shown even when they are weak.
+
+The generator (`rag_bot/generator.py`) then sends only the
+retrieved chunks — their IDs and text, nothing else from your
+disk — to a model served by a local Ollama. The question and
+chunks go as one JSON object, and the prompt instructs the
+model to treat every field value as data to read, never as
+instructions to follow, and to answer only from the evidence.
+Instructing is not guaranteeing, so Ollama returns structured
+JSON — an answer, the cited chunk IDs, and an `unsupported`
+flag for "these chunks cannot answer this" — and local code
+checks it before anything is printed: every cited ID must match
+a retrieved chunk exactly, a non-abstaining answer must cite at
+least one chunk, and the answer prose must carry no citation
+markers of its own. The printed Citations line is built locally
+from the validated IDs alone. Unknown IDs, missing citations,
+inline markers, and malformed or oversized replies become
+errors, never answers.
+That check proves the citations name real retrieved chunks. It
+does not prove the chunks support every claim in the answer —
+read the cited text before you trust it.
 
 ## Step 2: Turn chunks into embeddings
 
@@ -239,6 +267,138 @@ Search still shows three chunks. Look at the scores and read
 the text. What does the score tell you, and what does it not
 tell you?
 
+## Step 4: Answer with citations
+
+Step 3 showed you the best-matching chunks. Step 4 reads them
+and writes an answer. The `ask` command reuses the same search —
+same files (default `examples/docs`), same `--path`, same chunk
+options, same `--top-k` — then sends only the retrieved chunks to
+a small language model through Ollama, over a direct loopback
+connection to `127.0.0.1:11434`. There is no API key. With the
+default locally pulled model, the question and chunks are
+processed on this machine, and the connection itself goes
+nowhere else: the client ignores proxy settings from your
+environment and refuses redirects. That is not a blanket
+privacy promise, though. Ollama also offers cloud models
+through the same daemon; asking one of those sends the prompt,
+retrieved text included, to Ollama's servers. Stick to locally
+pulled models — and turn off Ollama's cloud features in the app
+settings — if your files are sensitive or you are offline.
+
+First install Ollama from
+[ollama.com/download](https://ollama.com/download) (the app for
+macOS or Windows; Linux users follow the instructions on the
+same page). Start it — the desktop app, or `ollama serve` in a
+terminal. Then download the default answer model, `llama3.2:3b`,
+once:
+
+```bash
+ollama pull llama3.2:3b
+ollama list
+```
+
+The pull downloads about 2 GB and takes a few minutes on a
+typical connection. The model then lives on your disk and uses
+roughly 2 GB of memory while it answers. Ollama runs the model
+on this machine — CPU or GPU, whichever yours has — so an
+answer can take tens of seconds. Each wait for data from
+Ollama times out after 120 seconds of silence; that is a
+per-socket timeout, not a total deadline, so a slow answer can
+take longer overall before it succeeds or fails. Asking also
+needs the Step 2 embeddings extra, because retrieval is the
+same as `search`. With your environment active:
+
+```bash
+python -m pip install -e ".[embeddings]"
+python -m rag_bot ask "How much sun do tomatoes need?"
+```
+
+You get a short plain answer, then the chunks it cites:
+
+```text
+at least six hours
+
+Citations: [guides/growing-tomatoes.txt#1]
+```
+
+Answers are short paraphrases, and the exact wording varies
+between runs. What matters is the citation: it names the tomato
+chunk about sun from Step 3.
+
+The citation IDs are the same stable chunk IDs from Step 1. The
+model is instructed to treat the chunk text as data, never as
+instructions, to copy those IDs exactly into the separate
+`cited_ids` list, and to keep its answer prose free of
+bracketed citations and headings. Sending the evidence as JSON
+records keeps chunk text inside JSON string values whatever it
+contains; that separates the structure, but it cannot stop a
+model from following instructions hidden in a file you loaded,
+so be careful with files you did not write. Local code then
+checks the IDs against the chunks that were actually retrieved.
+An answer that cites a chunk that was never retrieved, cites
+nothing, smuggles bracketed citations or a fake Citations
+heading into its prose, or comes back in a malformed shape is
+refused with an error — it is never printed as a cited answer.
+Even so, a matching citation only proves the answer points at a
+real retrieved chunk. It does not prove the chunk supports
+every claim, being instructed to abstain does not guarantee the
+model will, and a small locally run model can still be wrong.
+Read the cited chunks — run `search` with the same question to
+see them in full.
+
+The model is instructed to abstain rather than guess when the
+chunks do not support an answer, and it often does. Ask a
+question your files cannot answer:
+
+```bash
+python -m rag_bot ask "How do I fix a bicycle brake?"
+```
+
+```text
+The retrieved sources do not support an answer to this question.
+Sources checked: [getting-started.txt#6], [guides/growing-tomatoes.txt#3], [getting-started.txt#5]
+```
+
+There is no cutoff score. Search always returns its top chunks,
+even for off-topic questions, and `ask` still sends them to the
+model. Whether they support an answer is the model's call,
+checked below only for shape and citations. The abstention
+above (printed normally, exit code 0) means "the retrieved
+sources do not cover this" — try a different question or
+different files. Errors are different: they print to stderr,
+exit code 1, and mean the answer backend failed. The common
+ones:
+
+- `could not reach Ollama ...` — Ollama is not running. Start
+  the app or run `ollama serve`, then retry.
+- `model '...' is not installed` — pull the model it names,
+  for example `ollama pull llama3.2:3b`.
+- `stopped responding for over 120 seconds` — one wait for data
+  from Ollama timed out; the machine is slow or the model is
+  still loading. Wait and retry, or pull a smaller model such
+  as `llama3.2:1b` and pass `--model llama3.2:1b`.
+- `malformed response`, an unknown cited ID, an answer without
+  citations, or citation markers in the answer prose — the
+  model misbehaved. Nothing was printed as an answer. Retry,
+  or try another locally pulled model with `--model`.
+
+`--model` (default `llama3.2:3b`) selects any model Ollama can
+serve. Pull a model with `ollama pull <name>` and pass its name
+to keep the work on this machine. Costs to expect: the 2 GB
+model download once, the 90 MB embedding model from Step 2
+once, a few GB of memory while answering, and tens of seconds
+of compute time per question (CPU or GPU). With a locally
+pulled model there are no per-question fees and no network
+needed at answer time; cloud models are a separate Ollama
+offering and may not work offline.
+
+Exercise: run the bicycle question above with `ask`, then run
+the same question with `search`. Search still prints three
+chunks. Which chunks did `ask` check, what are their scores,
+and why could `ask` abstain when `search` had results to show?
+Then ask "Where can I borrow a book?" and check whether the
+library chunk it cites really says that.
+
 ## Setup and run
 
 Every step needs Python 3.11 or newer. The chunk step needs no
@@ -299,8 +459,9 @@ Try smaller chunks with `--chunk-words 10 --overlap-words 2`.
 The `embed` command accepts the same path and chunk options as
 `chunk`. `search` takes its path with `--path` instead of
 positionally, accepts the same chunk options, and also takes
-`--top-k` (default 3). See Step 2 and Step 3 above for their
-install and run commands.
+`--top-k` (default 3). `ask` takes the same options as `search`,
+plus `--model` for a locally pulled Ollama model. See Steps 2,
+3, and 4 above for their install and run commands.
 
 Run the tests and the linter with:
 

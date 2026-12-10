@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "rag-bot"
 version = "0.1.0"
-description = "Learn RAG step by step: load local text files, split them into chunks, embed them locally, and search them by meaning."
+description = "Learn RAG step by step: load local text files, split them into chunks, embed them locally, search them by meaning, and answer with citations."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

@@ -31,6 +31,9 @@ Step 4 goes one step further: it sends the best-matching chunks
 to a small model running locally through Ollama. The model is
 instructed to write a short answer, list the chunks it used
 separately, or abstain when the chunks do not support an answer.
+Step 5 measures retrieval itself: it runs questions whose expected
+source is already known and reports how often that source shows
+up among the first few results.
 
 ## What it is
 
@@ -121,6 +124,17 @@ errors, never answers.
 That check proves the citations name real retrieved chunks. It
 does not prove the chunks support every claim in the answer —
 read the cited text before you trust it.
+
+The evaluator (`rag_bot/evaluator.py`) loads labeled questions
+from a small JSON file. Each label is a document path relative to
+the corpus folder, never a chunk number, so changing chunk
+boundaries does not invalidate a label. The corpus is embedded
+once per run; every question is embedded with the same model and
+ranked by the same cosine search as Step 3. A question is a hit
+when any chunk from an expected document appears among the first
+`k` results. The denominator is the number of questions — a
+question with two expected documents in its results still counts
+as one hit, not two.
 
 ## Step 2: Turn chunks into embeddings
 
@@ -399,6 +413,129 @@ and why could `ask` abstain when `search` had results to show?
 Then ask "Where can I borrow a book?" and check whether the
 library chunk it cites really says that.
 
+## Step 5: Measure retrieval with labeled questions
+
+Step 3 searches and Step 4 answers, but how good is the search
+itself? Step 5 checks it directly. You write questions whose
+expected source you already know, run them, and count how often
+search finds that source. No Ollama and no answer model are
+needed for this step — it only measures retrieval, using the same
+Step 2 embeddings extra:
+
+```bash
+python -m pip install -e ".[embeddings]"
+python -m rag_bot eval
+```
+
+The defaults are the sample corpus (`examples/docs`) and the
+bundled labeled questions (`examples/questions.json`), so the
+command above needs no options:
+
+```text
+Hit rate at k=3: 6/6 (100.0%)
+This measures retrieval only; it does not measure answer quality.
+Misses: none.
+```
+
+Here is how the number works. For each labeled question, the
+command searches exactly as in Step 3 — same model for chunks
+and question, same cosine ranking — and looks at the first `k`
+chunks (default 3, set with `--top-k`). If any of those chunks
+comes from an expected document, the question is a hit. The hit
+rate is hits divided by questions, shown as a fraction and a
+percentage. The denominator is the number of questions, not the
+number of chunks: a question whose results contain two expected
+documents, or the same expected document twice, still counts
+once. Misses are listed under the score with the question, the
+expected source(s), and the chunk IDs that were returned, so you
+can see what search found instead.
+
+This does not measure answer quality. No answers are generated
+in this step, so a high hit rate says only that the known source
+was retrieved — not that any answer built on it would be right.
+Read the 100% modestly, too: six questions worded to match
+their documents, in a corpus of only 16 chunks, are an easy
+test. It shows the measure works, not that search is already
+good — the exercise below shows a real miss.
+
+Labels name documents, not chunks. Each question lists the
+document path(s) relative to the corpus folder, such as
+`guides/growing-tomatoes.txt`, with no `#` chunk number. That
+means changing `--chunk-words` or `--overlap-words` cannot break
+a label: the right document stays the right document even when
+its chunks are split differently. The corpus is embedded once
+per run, then each question is searched against those vectors.
+
+To add your own questions, copy `examples/questions.json` or
+write a file in the same small format:
+
+```json
+{
+  "questions": [
+    {
+      "question": "How much sun do tomatoes need?",
+      "expected_sources": ["guides/growing-tomatoes.txt"]
+    }
+  ]
+}
+```
+
+Each entry needs a non-blank `question` and a non-empty
+`expected_sources` list of corpus-relative document paths (for a
+single-file corpus, just that file's name). Run it with
+`--questions your-file.json`. Other options match Step 3:
+`--path` selects the corpus, `--top-k` sets how many results
+count (default 3), and `--chunk-words` / `--overlap-words` set
+chunking. Bad files stop the run with an error before anything
+is scored — an unreadable or malformed file, an empty question
+list, a blank question, a missing label, or a label that is not
+in the corpus. There is no partial score, because a miss caused
+by a typo would tell you nothing about search.
+
+Exercise: see a question miss at `k=1` and hit at `k=3`. Copy
+`examples/questions.json` to `my-questions.json` and add this
+seventh question:
+
+```json
+{
+  "question": "Why should the folder come first?",
+  "expected_sources": ["getting-started.txt"]
+}
+```
+
+The label is truthful: the guide opens by telling you to make
+the project folder first, because a clean start makes later
+steps easier. Now run the copy at `k=1`:
+
+```bash
+python -m rag_bot eval --questions my-questions.json --top-k 1
+```
+
+```text
+Hit rate at k=1: 6/7 (85.7%)
+This measures retrieval only; it does not measure answer quality.
+Misses (1):
+- Why should the folder come first?
+  Expected: getting-started.txt
+  Returned: [guides/growing-tomatoes.txt#5]
+```
+
+The one returned chunk comes from the tomato guide — its words
+about light and growth outranked the guide that actually
+answers the question. Run the same command again with the
+default `k=3` (`python -m rag_bot eval --questions
+my-questions.json`): now the getting-started chunk is in the
+top three, so the question hits — 7/7 (100.0%), `Misses: none.`
+
+Same search, same question, only `k` changed. Bigger `k` makes
+a hit easier, and at `k=16` — with the default chunking the
+sample corpus has exactly 16 chunks — every chunk comes back,
+so any label inside the corpus hits automatically. A perfect
+score at a huge `k`, like the bundled 100% on six easy
+questions, proves little. The misses at small `k` are where
+search still needs work; try writing your own short questions
+and watch where they land.
+
 ## Setup and run
 
 Every step needs Python 3.11 or newer. The chunk step needs no
@@ -460,8 +597,11 @@ The `embed` command accepts the same path and chunk options as
 `chunk`. `search` takes its path with `--path` instead of
 positionally, accepts the same chunk options, and also takes
 `--top-k` (default 3). `ask` takes the same options as `search`,
-plus `--model` for a locally pulled Ollama model. See Steps 2,
-3, and 4 above for their install and run commands.
+plus `--model` for a locally pulled Ollama model. `eval` takes
+`--path` and the chunk options, plus `--questions` (default
+`examples/questions.json`) and `--top-k` (default 3); it needs
+the embeddings extra like `search`, but no Ollama. See Steps 2,
+3, 4, and 5 above for their install and run commands.
 
 Run the tests and the linter with:
 

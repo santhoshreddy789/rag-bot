@@ -11,6 +11,12 @@ from rag_bot.embedder import (
     TextEmbedder,
     embed_chunks,
 )
+from rag_bot.evaluator import (
+    EvalError,
+    EvalReport,
+    evaluate,
+    load_questions,
+)
 from rag_bot.generator import (
     DEFAULT_OLLAMA_MODEL,
     GenerationError,
@@ -23,10 +29,11 @@ from rag_bot.retriever import RetrievalError, SearchResult, retrieve
 
 PREVIEW_VALUES = 5
 DEFAULT_SEARCH_PATH = "examples/docs"
+DEFAULT_QUESTIONS_PATH = "examples/questions.json"
 
 
 def _add_chunk_settings(subparser: argparse.ArgumentParser) -> None:
-    """Add the chunk-size options shared by chunk, embed, search, and ask."""
+    """Add the chunk-size options shared by chunk, embed, search, ask, eval."""
     subparser.add_argument(
         "--chunk-words",
         type=int,
@@ -89,12 +96,30 @@ def _format_search_result(result: SearchResult) -> str:
     return f"[{result.id}] (score: {score:.4f})"
 
 
+def _print_eval_report(report: EvalReport) -> None:
+    print(
+        f"Hit rate at k={report.top_k}: {report.hits}/{report.total} "
+        f"({report.percentage:.1f}%)"
+    )
+    print("This measures retrieval only; it does not measure answer quality.")
+    misses = [outcome for outcome in report.outcomes if not outcome.hit]
+    if not misses:
+        print("Misses: none.")
+        return
+    print(f"Misses ({len(misses)}):")
+    for miss in misses:
+        print(f"- {miss.question}")
+        print(f"  Expected: {', '.join(miss.expected_sources)}")
+        returned = ", ".join(f"[{returned_id}]" for returned_id in miss.returned_ids)
+        print(f"  Returned: {returned or '(none)'}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rag-bot",
         description=(
             "Learn RAG step by step, from document chunks to embeddings, "
-            "search, and cited answers."
+            "search, cited answers, and retrieval evaluation."
         ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -159,6 +184,46 @@ def build_parser() -> argparse.ArgumentParser:
             f"(default: {DEFAULT_OLLAMA_MODEL})."
         ),
     )
+
+    evaluate_parser = subparsers.add_parser(
+        "eval",
+        help="Measure retrieval hit rate at k on labeled questions.",
+        description=(
+            "Load a corpus (default: examples/docs) and a JSON file of "
+            "labeled questions (default: examples/questions.json). Each "
+            "question names the document path(s), relative to the corpus "
+            "folder, that should answer it. The corpus is embedded once, "
+            "each question is searched with the same model, and a hit "
+            "means any expected document appears among the first k "
+            "chunks. The denominator is the number of questions: each "
+            "question counts at most once, however many expected matches "
+            "the results contain. Only retrieval is measured, not "
+            "answer quality. No Ollama model is needed."
+        ),
+    )
+    evaluate_parser.add_argument(
+        "--questions",
+        default=DEFAULT_QUESTIONS_PATH,
+        help=(
+            "JSON file of labeled questions "
+            "(default: examples/questions.json)."
+        ),
+    )
+    evaluate_parser.add_argument(
+        "--path",
+        default=DEFAULT_SEARCH_PATH,
+        help=(
+            "A .txt file, or a folder searched recursively for .txt files "
+            "(default: examples/docs)."
+        ),
+    )
+    _add_chunk_settings(evaluate_parser)
+    evaluate_parser.add_argument(
+        "--top-k",
+        type=int,
+        default=3,
+        help="Results checked per question (default: 3; must be at least 1).",
+    )
     return parser
 
 
@@ -168,6 +233,12 @@ def main(
     generator: TextGenerator | None = None,
 ) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "eval" and args.top_k < 1:
+        print(
+            f"Error: --top-k must be at least 1, got {args.top_k}.",
+            file=sys.stderr,
+        )
+        return 1
     if args.command in ("search", "ask"):
         if not args.query.strip():
             print("Error: question must not be blank.", file=sys.stderr)
@@ -204,6 +275,21 @@ def main(
         active_embedder = embedder
     else:
         active_embedder = SentenceTransformerEmbedder()
+
+    if args.command == "eval":
+        try:
+            labeled_questions = load_questions(args.questions)
+            report = evaluate(
+                chunks,
+                labeled_questions,
+                active_embedder,
+                top_k=args.top_k,
+            )
+        except (EvalError, EmbeddingError, RetrievalError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        _print_eval_report(report)
+        return 0
 
     if args.command in ("search", "ask"):
         try:

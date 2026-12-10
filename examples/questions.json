@@ -1,0 +1,28 @@
+{
+  "questions": [
+    {
+      "question": "How do I activate a virtual environment on macOS or Linux?",
+      "expected_sources": ["getting-started.txt"]
+    },
+    {
+      "question": "What do I run to install the project itself after activating the virtual environment?",
+      "expected_sources": ["getting-started.txt"]
+    },
+    {
+      "question": "How much sun do tomatoes need each day?",
+      "expected_sources": ["guides/growing-tomatoes.txt"]
+    },
+    {
+      "question": "Why should I push a sturdy stake or cage into the ground before a tomato plant gets tall?",
+      "expected_sources": ["guides/growing-tomatoes.txt"]
+    },
+    {
+      "question": "How are older books arranged in the library catalogue?",
+      "expected_sources": ["library-visit.txt"]
+    },
+    {
+      "question": "When does the library open on weekdays, and where can you find a quiet corner?",
+      "expected_sources": ["library-visit.txt"]
+    }
+  ]
+}

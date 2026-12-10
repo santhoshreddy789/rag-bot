@@ -4,6 +4,7 @@ import textwrap
 from pathlib import Path
 
 from rag_bot.cli import main
+from rag_bot.generator import GeneratedAnswer, GenerationError
 
 
 class FakeEmbedder:
@@ -612,3 +613,318 @@ def test_chunk_command_works_without_numpy_or_sentence_transformers(tmp_path):
     assert result.returncode == 0
     assert "[notes.txt#1]\nhello there world\n" in result.stdout
     assert "Traceback" not in result.stderr
+
+
+class FakeGenerator:
+    """Fake answer generator: records its input, returns or raises."""
+
+    def __init__(self, generated=None, exc=None):
+        self.calls = []
+        self._generated = generated
+        self._exc = exc
+
+    def generate(self, question, sources):
+        self.calls.append((question, [source.id for source in sources]))
+        if self._exc is not None:
+            raise self._exc
+        return self._generated
+
+
+ASK_QUESTION = "How much sun do tomatoes need?"
+ASK_TOMATO_TEXT = "Tomatoes want at least six hours of sun."
+ASK_LIBRARY_TEXT = "The library opens early on weekdays."
+
+
+def ask_embedder():
+    return MappingEmbedder(
+        {
+            ASK_TOMATO_TEXT: [1.0, 0.0],
+            ASK_LIBRARY_TEXT: [0.0, 1.0],
+            ASK_QUESTION: [1.0, 0.0],
+        }
+    )
+
+
+def write_ask_docs(tmp_path):
+    write(tmp_path / "a.txt", ASK_TOMATO_TEXT)
+    write(tmp_path / "b.txt", ASK_LIBRARY_TEXT)
+
+
+def test_ask_command_prints_answer_with_citations(tmp_path, capsys):
+    write_ask_docs(tmp_path)
+    fake_embedder = ask_embedder()
+    fake_generator = FakeGenerator(
+        generated=GeneratedAnswer(
+            answer="Tomatoes need at least six hours of sun.",
+            cited_ids=("a.txt#1",),
+            unsupported=False,
+        )
+    )
+
+    exit_code = main(
+        [
+            "ask",
+            ASK_QUESTION,
+            "--path",
+            str(tmp_path),
+            "--top-k",
+            "2",
+        ],
+        embedder=fake_embedder,
+        generator=fake_generator,
+    )
+
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert out == (
+        "Tomatoes need at least six hours of sun.\n"
+        "\n"
+        "Citations: [a.txt#1]\n"
+    )
+    assert fake_generator.calls == [
+        (ASK_QUESTION, ["a.txt#1", "b.txt#1"])
+    ]
+
+
+def test_ask_command_abstains_when_sources_do_not_support_an_answer(
+    tmp_path, capsys
+):
+    write_ask_docs(tmp_path)
+    fake_generator = FakeGenerator(
+        generated=GeneratedAnswer(
+            answer="", cited_ids=(), unsupported=True
+        )
+    )
+
+    exit_code = main(
+        ["ask", ASK_QUESTION, "--path", str(tmp_path)],
+        embedder=ask_embedder(),
+        generator=fake_generator,
+    )
+
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert "do not support an answer" in out
+    assert "Sources checked: [a.txt#1], [b.txt#1]" in out
+    assert "Citations:" not in out
+
+
+def test_ask_command_invented_citation_is_never_printed_as_grounded(
+    tmp_path, capsys
+):
+    write_ask_docs(tmp_path)
+    fake_generator = FakeGenerator(
+        generated=GeneratedAnswer(
+            answer="Tomatoes need sun.",
+            cited_ids=("missing.txt#9",),
+            unsupported=False,
+        )
+    )
+
+    exit_code = main(
+        ["ask", ASK_QUESTION, "--path", str(tmp_path)],
+        embedder=ask_embedder(),
+        generator=fake_generator,
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert captured.out == ""
+    assert "not one of the retrieved" in captured.err
+
+
+def test_ask_command_inline_citation_marker_is_never_printed(
+    tmp_path, capsys
+):
+    write_ask_docs(tmp_path)
+    fake_generator = FakeGenerator(
+        generated=GeneratedAnswer(
+            answer="Tomatoes need sun [a.txt#1].",
+            cited_ids=("a.txt#1",),
+            unsupported=False,
+        )
+    )
+
+    exit_code = main(
+        ["ask", ASK_QUESTION, "--path", str(tmp_path)],
+        embedder=ask_embedder(),
+        generator=fake_generator,
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert captured.out == ""
+    assert "citation markers" in captured.err
+
+
+def test_ask_command_answer_without_citations_is_an_error(
+    tmp_path, capsys
+):
+    write_ask_docs(tmp_path)
+    fake_generator = FakeGenerator(
+        generated=GeneratedAnswer(
+            answer="Tomatoes need sun.", cited_ids=(), unsupported=False
+        )
+    )
+
+    exit_code = main(
+        ["ask", ASK_QUESTION, "--path", str(tmp_path)],
+        embedder=ask_embedder(),
+        generator=fake_generator,
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert captured.out == ""
+    assert "without any citations" in captured.err
+
+
+def test_ask_command_generator_failure_is_a_clean_error(tmp_path, capsys):
+    write_ask_docs(tmp_path)
+    fake_generator = FakeGenerator(
+        exc=GenerationError(
+            "could not reach Ollama at http://127.0.0.1:11434. "
+            "Is Ollama installed and running?"
+        )
+    )
+
+    exit_code = main(
+        ["ask", ASK_QUESTION, "--path", str(tmp_path)],
+        embedder=ask_embedder(),
+        generator=fake_generator,
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert captured.out == ""
+    assert "Error:" in captured.err
+    assert "could not reach Ollama" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_ask_command_unexpected_generator_failure_is_a_clean_error(
+    tmp_path, capsys
+):
+    write_ask_docs(tmp_path)
+    fake_generator = FakeGenerator(exc=RuntimeError("kaput"))
+
+    exit_code = main(
+        ["ask", ASK_QUESTION, "--path", str(tmp_path)],
+        embedder=ask_embedder(),
+        generator=fake_generator,
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert captured.out == ""
+    assert "answer model failed" in captured.err
+    assert "kaput" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_ask_command_passes_the_model_option_to_the_generator(
+    tmp_path, capsys, monkeypatch
+):
+    write_ask_docs(tmp_path)
+    captured = {}
+    fake_generator = FakeGenerator(
+        generated=GeneratedAnswer(
+            answer="Tomatoes need sun.",
+            cited_ids=("a.txt#1",),
+            unsupported=False,
+        )
+    )
+
+    def make_generator(model=None):
+        captured["model"] = model
+        return fake_generator
+
+    monkeypatch.setattr("rag_bot.cli.OllamaGenerator", make_generator)
+
+    exit_code = main(
+        [
+            "ask",
+            ASK_QUESTION,
+            "--path",
+            str(tmp_path),
+            "--model",
+            "qwen2.5:1.5b",
+        ],
+        embedder=ask_embedder(),
+    )
+
+    assert exit_code == 0
+    assert captured["model"] == "qwen2.5:1.5b"
+
+
+def test_ask_command_uses_examples_docs_by_default(monkeypatch, capsys):
+    monkeypatch.chdir(repo_root())
+    fake_generator = FakeGenerator(
+        generated=GeneratedAnswer(
+            answer="Tomatoes need as much sun as you can give them.",
+            cited_ids=("guides/growing-tomatoes.txt#1",),
+            unsupported=False,
+        )
+    )
+
+    exit_code = main(
+        ["ask", ASK_QUESTION],
+        embedder=KeywordEmbedder(),
+        generator=fake_generator,
+    )
+
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert "Citations: [guides/growing-tomatoes.txt#1]" in out
+    assert fake_generator.calls[0][0] == ASK_QUESTION
+    assert fake_generator.calls[0][1][0] == "guides/growing-tomatoes.txt#1"
+    assert len(fake_generator.calls[0][1]) == 3
+
+
+def test_ask_command_blank_question_never_retrieves_or_generates(
+    tmp_path, capsys
+):
+    write_ask_docs(tmp_path)
+    fake_embedder = ask_embedder()
+    fake_generator = FakeGenerator()
+
+    exit_code = main(
+        ["ask", "   ", "--path", str(tmp_path)],
+        embedder=fake_embedder,
+        generator=fake_generator,
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert captured.out == ""
+    assert "question must not be blank" in captured.err
+    assert fake_embedder.calls == []
+    assert fake_generator.calls == []
+
+
+def test_ask_command_non_positive_top_k_never_retrieves_or_generates(
+    tmp_path, capsys
+):
+    write_ask_docs(tmp_path)
+    fake_embedder = ask_embedder()
+    fake_generator = FakeGenerator()
+
+    for bad_value in ("0", "-1"):
+        exit_code = main(
+            [
+                "ask",
+                ASK_QUESTION,
+                "--path",
+                str(tmp_path),
+                f"--top-k={bad_value}",
+            ],
+            embedder=fake_embedder,
+            generator=fake_generator,
+        )
+        captured = capsys.readouterr()
+        assert exit_code == 1
+        assert captured.out == ""
+        assert "--top-k must be at least 1" in captured.err
+
+    assert fake_embedder.calls == []
+    assert fake_generator.calls == []

@@ -9,8 +9,8 @@ first.
 
 NumPy is imported lazily, only when a search runs, so importing this
 module and the ``chunk`` command need nothing extra installed. Install
-NumPy (with the embedding model) only for ``embed`` and ``search``
-with::
+NumPy (with the embedding model) only for ``embed``, ``search``, and
+``eval`` with::
 
     python -m pip install -e ".[embeddings]"
 """
@@ -57,8 +57,8 @@ def _load_numpy() -> ModuleType:
     except ModuleNotFoundError as exc:
         if exc.name == "numpy" or (exc.name or "").startswith("numpy."):
             raise RetrievalError(
-                "the optional NumPy package is not installed, so the "
-                "search command cannot run. Install it "
+                "the optional NumPy package is not installed, so "
+                "search and eval cannot run. Install it "
                 'with: python -m pip install -e ".[embeddings]"'
             ) from exc
         detail = _detail(exc)
